@@ -1,0 +1,4 @@
+# Pyrofork is the actively maintained Pyrogram-compatible fork and supports Python 3.14.
+pyrofork==2.3.69
+tgcrypto>=1.2.5
+aiohttp>=3.10,<4
