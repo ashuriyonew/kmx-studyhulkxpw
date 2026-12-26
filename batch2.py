@@ -2,6 +2,7 @@
 StudyHulkXPW Extractor Bot
 - Telegram bot (Pyrogram) that extracts video (HLS) + PDF URLs from studyhulkxpw.ai.studio
 - Auth: cookies (accessToken, refreshToken, sh_device_id, sh_key_verify, GAESA)
+- Features: /fullbatch (Subject-wise, Topic-wise, TODAY)
 - Deployable on Render Web Service (uses PORT for health check)
 """
 
@@ -85,7 +86,6 @@ def get_headers(referer=None):
 
 
 def get_cookies(cookie_str):
-    """Parse a cookie header string into dict."""
     out = {}
     if not cookie_str:
         return out
@@ -106,7 +106,6 @@ def safe_filename(name):
 
 
 def _dedupe_lines(lines):
-    """Remove duplicate URLs while preserving first occurrence order."""
     out = []
     seen = set()
     for line in lines:
@@ -125,17 +124,10 @@ def _dedupe_lines(lines):
 
 
 def extract_proxy_pdf_url(proxy_url):
-    """
-    proxyUrl looks like: /batches-4/api/proxy/pdf?url=https%3A%2F%2F...&name=...&download=1
-    Extract the direct 'url' query param (decoded).
-    """
     if not proxy_url:
         return None
     try:
-        if proxy_url.startswith("http"):
-            qs = parse_qs(urlparse(proxy_url).query)
-        else:
-            qs = parse_qs(urlparse(proxy_url).query)
+        qs = parse_qs(urlparse(proxy_url).query)
         u = qs.get("url", [None])[0]
         if u:
             return unquote(u)
@@ -250,7 +242,6 @@ async def api_batches(session, cookie_str, page=1, limit=24, q=None):
 
 
 async def api_search_batches(session, cookie_str, name):
-    """Search batches with pagination (limit 24)."""
     all_batches = []
     seen = set()
     page = 1
@@ -346,10 +337,27 @@ async def api_lecture_detail(session, cookie_str, lecture_id, batch_id, subject_
                 return None, f"HTTP {resp.status}"
             data = await resp.json()
             lect = data.get("lecture", {}) or {}
-            stream = lect.get("streamUrl", "")
-            if stream:
-                return make_absolute(stream), None
-            return None, "Empty streamUrl"
+            return lect, None
+    except Exception as e:
+        return None, f"Err: {str(e)[:60]}"
+
+
+async def api_live(session, cookie_str, batch_id):
+    """Fetch today's live classes + notes."""
+    try:
+        async with session.get(
+            f"{BASE_URL}/batches-2/api/batch/{batch_id}/live",
+            headers=get_headers(f"{BASE_URL}/study?tab=batches-2&batch={batch_id}"),
+            cookies=get_cookies(cookie_str),
+            timeout=aiohttp.ClientTimeout(total=60),
+        ) as resp:
+            if resp.status != 200:
+                return None, f"HTTP {resp.status}"
+            data = await resp.json()
+            return {
+                "liveClasses": data.get("liveClasses", []) or [],
+                "todaysNotes": data.get("todaysNotes", []) or [],
+            }, None
     except Exception as e:
         return None, f"Err: {str(e)[:60]}"
 
@@ -388,22 +396,24 @@ async def extract_topic(session, cookie_str, batch_id, subject_id,
         out.append(f"❌ [{err}]")
         return out
 
-    # 1. Videos (lectures)
     for v in sorted(content["lectures"], key=lambda x: str(x.get("date") or "")):
         vid = v.get("id") or v.get("videoId")
         title = clean_topic(v.get("title") or "Unknown")
         if not vid:
             continue
-        stream, verr = await api_lecture_detail(session, cookie_str, vid, batch_id, subject_id)
-        if stream:
-            out.append(f"{title}:{stream}")
-            progress["urls"] += 1
+        lect, lerr = await api_lecture_detail(session, cookie_str, vid, batch_id, subject_id)
+        if lect:
+            stream = lect.get("streamUrl", "")
+            if stream:
+                out.append(f"{title}:{make_absolute(stream)}")
+                progress["urls"] += 1
+            else:
+                out.append(f"{title}:❌ [Empty streamUrl]")
         else:
-            out.append(f"{title}:❌ [{verr}]")
+            out.append(f"{title}:❌ [{lerr}]")
         progress["done"] += 1
         await _maybe_update_progress(progress, progress_msg, progress_name, started_at)
 
-    # 2. PDFs
     for p in sorted(content["pdfs"], key=lambda x: str(x.get("date") or "")):
         title = clean_topic(p.get("title") or "PDF")
         direct = extract_proxy_pdf_url(p.get("proxyUrl") or p.get("downloadUrl"))
@@ -412,6 +422,60 @@ async def extract_topic(session, cookie_str, batch_id, subject_id,
             progress["urls"] += 1
         else:
             out.append(f"{title}:❌ [No direct URL]")
+        progress["done"] += 1
+        await _maybe_update_progress(progress, progress_msg, progress_name, started_at)
+
+    return _dedupe_lines(out)
+
+
+async def extract_today(session, cookie_str, batch_id,
+                        progress, progress_name, started_at, progress_msg):
+    """Extract today's live classes (videos) + attachments (PDFs)."""
+    out = []
+    data, err = await api_live(session, cookie_str, batch_id)
+    if err or not data:
+        out.append(f"❌ [live API error: {err}]")
+        return out
+
+    live_classes = data.get("liveClasses", [])
+    todays_notes = data.get("todaysNotes", [])
+
+    for lc in live_classes:
+        vid = lc.get("id") or lc.get("videoId")
+        title = clean_topic(lc.get("title") or "Live Class")
+        subj_id = lc.get("subjectId", "")
+        subj_name = clean_topic(lc.get("subjectName") or "Subject")
+        if not vid:
+            continue
+        lect, lerr = await api_lecture_detail(session, cookie_str, vid, batch_id, subj_id)
+        if lect:
+            stream = lect.get("streamUrl", "")
+            if stream:
+                out.append(f"[{subj_name}] {title}:{make_absolute(stream)}")
+                progress["urls"] += 1
+            else:
+                out.append(f"[{subj_name}] {title}:❌ [Empty streamUrl]")
+            # attachments (PDFs)
+            for att in (lect.get("attachments") or []):
+                att_title = clean_topic(att.get("title") or "PDF")
+                direct = extract_proxy_pdf_url(att.get("proxyUrl") or att.get("downloadUrl"))
+                if direct:
+                    out.append(f"[{subj_name}] {att_title}:{direct}")
+                    progress["urls"] += 1
+        else:
+            out.append(f"[{subj_name}] {title}:❌ [{lerr}]")
+        progress["done"] += 1
+        await _maybe_update_progress(progress, progress_msg, progress_name, started_at)
+
+    # todaysNotes (if any)
+    for note in todays_notes:
+        if not isinstance(note, dict):
+            continue
+        title = clean_topic(note.get("title") or "Note")
+        direct = extract_proxy_pdf_url(note.get("proxyUrl") or note.get("downloadUrl"))
+        if direct:
+            out.append(f"{title}:{direct}")
+            progress["urls"] += 1
         progress["done"] += 1
         await _maybe_update_progress(progress, progress_msg, progress_name, started_at)
 
@@ -428,12 +492,12 @@ async def start_cmd(client, message):
         f"👋 **Welcome {message.from_user.mention}!**\n\n"
         "Main **studyhulkxpw.ai.studio** ka extractor bot hoon.\n\n"
         "🚀 **Commands:**\n"
-        "👉 `/fullbatch` — Batch ka poora content (videos + PDFs) extract karo\n"
+        "👉 `/fullbatch` — Batch ka poora content (videos + PDFs + TODAY)\n"
         "👉 `/cancel` — Chal raha kaam rok do\n\n"
         "**Kaise kaam karta hai:**\n"
         "1️⃣ Tum apne browser cookies paste karo (Network tab se)\n"
         "2️⃣ Batch name search karo\n"
-        "3️⃣ Subject/Chapter select karo\n"
+        "3️⃣ Subject/Topic/Today select karo\n"
         "4️⃣ Bot TXT file bhej dega — saare links ke saath\n\n"
         "👨‍💻 **Developer:** (tumhara naam)"
     )
@@ -552,6 +616,7 @@ async def handle_batch_select(client, cb):
     buttons = [
         [InlineKeyboardButton("📚 Subject Wise", callback_data="fb_mode_subject")],
         [InlineKeyboardButton("📖 Topic Wise", callback_data="fb_mode_chapter")],
+        [InlineKeyboardButton("📅 Today", callback_data="fb_mode_today")],
     ]
     await cb.message.edit_text(
         f"📦 **Batch:** {cache['batch_name']}\n\nExtraction mode select karo:",
@@ -562,13 +627,18 @@ async def handle_batch_select(client, cb):
 # ==========================================
 # CALLBACKS: MODE SELECT
 # ==========================================
-@app.on_callback_query(filters.regex(r"^fb_mode_(subject|chapter)$"))
+@app.on_callback_query(filters.regex(r"^fb_mode_(subject|chapter|today)$"))
 async def handle_mode(client, cb):
     chat_id = cb.message.chat.id
     mode = cb.matches[0].group(1)
     cache = user_cache.get(chat_id, {})
     cache["fb_mode"] = mode
     await cb.answer()
+
+    if mode == "today":
+        await cb.message.edit_text("📅 **Today** ka data load kar raha hoon... (thoda time lag sakta hai)")
+        await run_today_extraction(client, cb.message, chat_id)
+        return
 
     cookie_str = cache["cookie"]
     batch_id = cache["batch_id"]
@@ -785,10 +855,8 @@ async def run_subject_extraction(client, message, chat_id):
 
                 subj_lines = []
                 for t in topics:
-                    if not (t.get("notesCount") or t.get("videosCount") or t.get("exercisesCount")):
-                        # skip empty topics
-                        if not (t.get("notesCount") or t.get("videosCount")):
-                            continue
+                    if not (t.get("notesCount") or t.get("videosCount")):
+                        continue
                     t_lines = await extract_topic(
                         session, cookie_str, batch_id, subj_id, t, subj_name,
                         progress, f"📚 {subj_name} → {t.get('name','')}", started_at, message,
@@ -867,6 +935,48 @@ async def run_topic_extraction(client, message, chat_id):
                 f"📖 **Subject:** {subj_name}\n"
                 f"📝 **Topics:** {len(selected)}\n"
                 f"🔗 **URLs:** {len([x for x in all_lines if 'http' in x])}\n"
+                f"📦 **Batch:** {batch_name}"
+            ),
+        )
+        await safe_delete(message)
+    except Exception as e:
+        try:
+            await message.edit_text(f"❌ Error: {str(e)[:300]}")
+        except Exception:
+            pass
+
+
+async def run_today_extraction(client, message, chat_id):
+    cache = user_cache[chat_id]
+    cookie_str = cache["cookie"]
+    batch_id = cache["batch_id"]
+    batch_name = cache["batch_name"]
+
+    started_at = time.monotonic()
+    progress = {"done": 0, "urls": 0, "total": 0, "message": message}
+
+    await message.edit_text("📅 **Today data load kar raha hoon...** (thoda time lag sakta hai)")
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            lines = await extract_today(
+                session, cookie_str, batch_id,
+                progress, "📅 Today", started_at, message,
+            )
+
+        lines = _dedupe_lines(lines)
+        if not lines:
+            await message.edit_text("❌ Aaj ka koi content nahi mila (live classes ya notes).")
+            return
+
+        file_bytes = ("\ufeff" + "\n".join(lines).strip()).encode("utf-8")
+        f = BytesIO(file_bytes)
+        f.name = f"{safe_filename(batch_name)}_today.txt"
+        await client.send_document(
+            chat_id, f,
+            caption=(
+                f"📅 **Today's Content**\n"
+                f"🔗 **URLs:** {len([x for x in lines if 'http' in x])}\n"
                 f"📦 **Batch:** {batch_name}"
             ),
         )
