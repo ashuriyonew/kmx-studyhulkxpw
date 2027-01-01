@@ -2,6 +2,7 @@
 StudyHulkXPW Extractor Bot
 - Telegram bot (Pyrogram) that extracts video (HLS) + PDF URLs from studyhulkxpw.ai.studio
 - Auth: cookies (accessToken, refreshToken, sh_device_id, sh_key_verify, GAESA)
+- Output format: `TITLE || URL` (safe delimiter, URLs me ':' hota hai isliye '||' use kiya)
 - Features: /fullbatch (Subject-wise, Topic-wise, TODAY)
 - Deployable on Render Web Service (uses PORT for health check)
 """
@@ -45,6 +46,12 @@ app = Client("studyhulkxpw_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT
 
 user_cache = {}
 user_state = {}
+
+# ==========================================
+# SAFE DELIMITER
+# URL me ':' hota hai, isliye '||' use karo (URL me kabhi nahi aata)
+# ==========================================
+LINE_DELIM = " || "
 
 
 # ==========================================
@@ -98,7 +105,10 @@ def get_cookies(cookie_str):
 
 
 def clean_topic(t):
-    return str(t or "Unknown").replace("||", "").replace("  ", " ").strip()
+    """Remove problematic chars from title (delimiter, newlines, etc.)"""
+    s = str(t or "Unknown")
+    s = s.replace("||", "").replace("\n", " ").replace("\r", " ").replace("  ", " ")
+    return s.strip()
 
 
 def safe_filename(name):
@@ -106,11 +116,13 @@ def safe_filename(name):
 
 
 def _dedupe_lines(lines):
+    """Dedupe by URL. Handles both 'title || url' and 'title:url' formats."""
     out = []
     seen = set()
     for line in lines:
         if not isinstance(line, str):
             continue
+        # Extract URL from line (works for both formats)
         m = re.search(r"https?://\S+", line)
         if not m:
             out.append(line)
@@ -142,6 +154,12 @@ def make_absolute(url):
     if url.startswith("http"):
         return url
     return BASE_URL + url
+
+
+def format_line(title, url):
+    """Safe format: `title || url` — URL me ':' hota hai isliye '||' use kiya."""
+    t = clean_topic(title)
+    return f"{t}{LINE_DELIM}{url}"
 
 
 # ==========================================
@@ -343,7 +361,6 @@ async def api_lecture_detail(session, cookie_str, lecture_id, batch_id, subject_
 
 
 async def api_live(session, cookie_str, batch_id):
-    """Fetch today's live classes + notes."""
     try:
         async with session.get(
             f"{BASE_URL}/batches-2/api/batch/{batch_id}/live",
@@ -396,6 +413,7 @@ async def extract_topic(session, cookie_str, batch_id, subject_id,
         out.append(f"❌ [{err}]")
         return out
 
+    # 1. Videos (lectures)
     for v in sorted(content["lectures"], key=lambda x: str(x.get("date") or "")):
         vid = v.get("id") or v.get("videoId")
         title = clean_topic(v.get("title") or "Unknown")
@@ -405,23 +423,32 @@ async def extract_topic(session, cookie_str, batch_id, subject_id,
         if lect:
             stream = lect.get("streamUrl", "")
             if stream:
-                out.append(f"{title}:{make_absolute(stream)}")
+                url = make_absolute(stream)
+                out.append(format_line(title, url))
                 progress["urls"] += 1
             else:
-                out.append(f"{title}:❌ [Empty streamUrl]")
+                out.append(f"{title} — ❌ [Empty streamUrl]")
+            # attachments (PDFs) from lecture detail
+            for att in (lect.get("attachments") or []):
+                att_title = clean_topic(att.get("title") or "PDF")
+                direct = extract_proxy_pdf_url(att.get("proxyUrl") or att.get("downloadUrl"))
+                if direct:
+                    out.append(format_line(att_title, direct))
+                    progress["urls"] += 1
         else:
-            out.append(f"{title}:❌ [{lerr}]")
+            out.append(f"{title} — ❌ [{lerr}]")
         progress["done"] += 1
         await _maybe_update_progress(progress, progress_msg, progress_name, started_at)
 
+    # 2. PDFs
     for p in sorted(content["pdfs"], key=lambda x: str(x.get("date") or "")):
         title = clean_topic(p.get("title") or "PDF")
         direct = extract_proxy_pdf_url(p.get("proxyUrl") or p.get("downloadUrl"))
         if direct:
-            out.append(f"{title}:{direct}")
+            out.append(format_line(title, direct))
             progress["urls"] += 1
         else:
-            out.append(f"{title}:❌ [No direct URL]")
+            out.append(f"{title} — ❌ [No direct URL]")
         progress["done"] += 1
         await _maybe_update_progress(progress, progress_msg, progress_name, started_at)
 
@@ -430,7 +457,6 @@ async def extract_topic(session, cookie_str, batch_id, subject_id,
 
 async def extract_today(session, cookie_str, batch_id,
                         progress, progress_name, started_at, progress_msg):
-    """Extract today's live classes (videos) + attachments (PDFs)."""
     out = []
     data, err = await api_live(session, cookie_str, batch_id)
     if err or not data:
@@ -451,30 +477,29 @@ async def extract_today(session, cookie_str, batch_id,
         if lect:
             stream = lect.get("streamUrl", "")
             if stream:
-                out.append(f"[{subj_name}] {title}:{make_absolute(stream)}")
+                url = make_absolute(stream)
+                out.append(format_line(f"[{subj_name}] {title}", url))
                 progress["urls"] += 1
             else:
-                out.append(f"[{subj_name}] {title}:❌ [Empty streamUrl]")
-            # attachments (PDFs)
+                out.append(f"[{subj_name}] {title} — ❌ [Empty streamUrl]")
             for att in (lect.get("attachments") or []):
                 att_title = clean_topic(att.get("title") or "PDF")
                 direct = extract_proxy_pdf_url(att.get("proxyUrl") or att.get("downloadUrl"))
                 if direct:
-                    out.append(f"[{subj_name}] {att_title}:{direct}")
+                    out.append(format_line(f"[{subj_name}] {att_title}", direct))
                     progress["urls"] += 1
         else:
-            out.append(f"[{subj_name}] {title}:❌ [{lerr}]")
+            out.append(f"[{subj_name}] {title} — ❌ [{lerr}]")
         progress["done"] += 1
         await _maybe_update_progress(progress, progress_msg, progress_name, started_at)
 
-    # todaysNotes (if any)
     for note in todays_notes:
         if not isinstance(note, dict):
             continue
         title = clean_topic(note.get("title") or "Note")
         direct = extract_proxy_pdf_url(note.get("proxyUrl") or note.get("downloadUrl"))
         if direct:
-            out.append(f"{title}:{direct}")
+            out.append(format_line(title, direct))
             progress["urls"] += 1
         progress["done"] += 1
         await _maybe_update_progress(progress, progress_msg, progress_name, started_at)
@@ -494,11 +519,8 @@ async def start_cmd(client, message):
         "🚀 **Commands:**\n"
         "👉 `/fullbatch` — Batch ka poora content (videos + PDFs + TODAY)\n"
         "👉 `/cancel` — Chal raha kaam rok do\n\n"
-        "**Kaise kaam karta hai:**\n"
-        "1️⃣ Tum apne browser cookies paste karo (Network tab se)\n"
-        "2️⃣ Batch name search karo\n"
-        "3️⃣ Subject/Topic/Today select karo\n"
-        "4️⃣ Bot TXT file bhej dega — saare links ke saath\n\n"
+        "**Output format:** `TITLE || URL`\n"
+        "(URL me `:` hota hai isliye `||` delimiter use kiya — koi confusion nahi)\n\n"
         "👨‍💻 **Developer:** (tumhara naam)"
     )
 
