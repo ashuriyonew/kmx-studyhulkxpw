@@ -1,8 +1,9 @@
 """
 StudyHulkXPW Extractor Bot
 - Telegram bot (Pyrogram) that extracts video (HLS) + PDF URLs from studyhulkxpw.ai.studio
-- Auth: cookies (accessToken, refreshToken, sh_device_id, sh_key_verify, GAESA)
+- Auth: cookies (accessToken, refreshToken, sh_device_id, sh_key_verify, GAESA, cf_clearance)
 - Output format: `TITLE || URL` (safe delimiter, URLs me ':' hota hai isliye '||' use kiya)
+- PDF: proxy chain — `/batches-2/api/pdf-proxy?url=<encoded_proxyUrl>&name=<filename>`
 - Features: /fullbatch (Subject-wise, Topic-wise, TODAY)
 - Deployable on Render Web Service (uses PORT for health check)
 """
@@ -15,7 +16,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from io import BytesIO
-from urllib.parse import unquote, urlparse, parse_qs
+from urllib.parse import unquote, urlparse, parse_qs, quote
 
 # Pyrogram needs a current loop during import
 _boot_loop = asyncio.new_event_loop()
@@ -122,7 +123,6 @@ def _dedupe_lines(lines):
     for line in lines:
         if not isinstance(line, str):
             continue
-        # Extract URL from line (works for both formats)
         m = re.search(r"https?://\S+", line)
         if not m:
             out.append(line)
@@ -135,17 +135,31 @@ def _dedupe_lines(lines):
     return out
 
 
-def extract_proxy_pdf_url(proxy_url):
+def build_pdf_proxy_url(proxy_url, name=""):
+    """
+    proxyUrl looks like: /batches-3/api/proxy/pdf?url=https%3A%2F%2F...&name=...
+    We wrap it in the outer pdf-proxy:
+      /batches-2/api/pdf-proxy?url=<encoded_proxyUrl>&name=<filename>
+    Returns absolute URL on BASE_URL.
+    """
     if not proxy_url:
         return None
+    # Extract filename from name= param if available
+    fname = name or ""
     try:
         qs = parse_qs(urlparse(proxy_url).query)
-        u = qs.get("url", [None])[0]
-        if u:
-            return unquote(u)
+        if not fname:
+            fname = qs.get("name", [""])[0]
     except Exception:
         pass
-    return None
+    # Build absolute inner proxy URL
+    inner = proxy_url if proxy_url.startswith("http") else (BASE_URL + proxy_url)
+    # Encode inner as query param for outer pdf-proxy
+    encoded_inner = quote(inner, safe="")
+    out = f"{BASE_URL}/batches-2/api/pdf-proxy?url={encoded_inner}"
+    if fname:
+        out += f"&name={quote(fname, safe='')}"
+    return out
 
 
 def make_absolute(url):
@@ -431,9 +445,12 @@ async def extract_topic(session, cookie_str, batch_id, subject_id,
             # attachments (PDFs) from lecture detail
             for att in (lect.get("attachments") or []):
                 att_title = clean_topic(att.get("title") or "PDF")
-                direct = extract_proxy_pdf_url(att.get("proxyUrl") or att.get("downloadUrl"))
-                if direct:
-                    out.append(format_line(att_title, direct))
+                pdf_url = build_pdf_proxy_url(
+                    att.get("proxyUrl") or att.get("downloadUrl"),
+                    name=att.get("fileName") or att_title,
+                )
+                if pdf_url:
+                    out.append(format_line(att_title, pdf_url))
                     progress["urls"] += 1
         else:
             out.append(f"{title} — ❌ [{lerr}]")
@@ -443,12 +460,15 @@ async def extract_topic(session, cookie_str, batch_id, subject_id,
     # 2. PDFs
     for p in sorted(content["pdfs"], key=lambda x: str(x.get("date") or "")):
         title = clean_topic(p.get("title") or "PDF")
-        direct = extract_proxy_pdf_url(p.get("proxyUrl") or p.get("downloadUrl"))
-        if direct:
-            out.append(format_line(title, direct))
+        pdf_url = build_pdf_proxy_url(
+            p.get("proxyUrl") or p.get("downloadUrl"),
+            name=p.get("fileName") or title,
+        )
+        if pdf_url:
+            out.append(format_line(title, pdf_url))
             progress["urls"] += 1
         else:
-            out.append(f"{title} — ❌ [No direct URL]")
+            out.append(f"{title} — ❌ [No proxy URL]")
         progress["done"] += 1
         await _maybe_update_progress(progress, progress_msg, progress_name, started_at)
 
@@ -484,9 +504,12 @@ async def extract_today(session, cookie_str, batch_id,
                 out.append(f"[{subj_name}] {title} — ❌ [Empty streamUrl]")
             for att in (lect.get("attachments") or []):
                 att_title = clean_topic(att.get("title") or "PDF")
-                direct = extract_proxy_pdf_url(att.get("proxyUrl") or att.get("downloadUrl"))
-                if direct:
-                    out.append(format_line(f"[{subj_name}] {att_title}", direct))
+                pdf_url = build_pdf_proxy_url(
+                    att.get("proxyUrl") or att.get("downloadUrl"),
+                    name=att.get("fileName") or att_title,
+                )
+                if pdf_url:
+                    out.append(format_line(f"[{subj_name}] {att_title}", pdf_url))
                     progress["urls"] += 1
         else:
             out.append(f"[{subj_name}] {title} — ❌ [{lerr}]")
@@ -497,9 +520,12 @@ async def extract_today(session, cookie_str, batch_id,
         if not isinstance(note, dict):
             continue
         title = clean_topic(note.get("title") or "Note")
-        direct = extract_proxy_pdf_url(note.get("proxyUrl") or note.get("downloadUrl"))
-        if direct:
-            out.append(format_line(title, direct))
+        pdf_url = build_pdf_proxy_url(
+            note.get("proxyUrl") or note.get("downloadUrl"),
+            name=note.get("fileName") or title,
+        )
+        if pdf_url:
+            out.append(format_line(title, pdf_url))
             progress["urls"] += 1
         progress["done"] += 1
         await _maybe_update_progress(progress, progress_msg, progress_name, started_at)
@@ -521,6 +547,7 @@ async def start_cmd(client, message):
         "👉 `/cancel` — Chal raha kaam rok do\n\n"
         "**Output format:** `TITLE || URL`\n"
         "(URL me `:` hota hai isliye `||` delimiter use kiya — koi confusion nahi)\n\n"
+        "**PDF links:** `/batches-2/api/pdf-proxy?url=...` (proxy chain, direct download)\n\n"
         "👨‍💻 **Developer:** (tumhara naam)"
     )
 
@@ -548,8 +575,8 @@ async def fullbatch_cmd(client, message):
         "koi bhi API request pe click karo → **Request Headers** me se `Cookie:` "
         "ki poori value copy karke yahan bhejo.\n\n"
         "Format (example):\n"
-        "`GAESA=...; sh_device_id=...; sh_key_verify=...; accessToken=...; refreshToken=...`\n\n"
-        "⚠️ **accessToken** zaroori hai (JWT, ~7 din valid)."
+        "`GAESA=...; sh_device_id=...; sh_key_verify=...; accessToken=...; refreshToken=...; cf_clearance=...`\n\n"
+        "⚠️ **accessToken** + **cf_clearance** zaroori hain."
     )
 
 
